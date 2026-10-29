@@ -719,6 +719,15 @@ async fn receive<S: Store>(
                     message.timestamp
                 )
             }
+            Received::MissedGroupChanges { changes, .. } => {
+                for change in changes {
+                    println!(
+                        "missed a group's revision {}: {} changes",
+                        change.changes.version,
+                        change.changes.changes.len()
+                    )
+                }
+            }
         }
     }
 
