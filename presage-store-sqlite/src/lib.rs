@@ -645,6 +645,8 @@ mod tests {
                     requesting_members: vec![],
                     invite_link_password: vec![],
                     description: None,
+                    announcements_only: false,
+                    terminated: false,
                 },
             )
             .await?;

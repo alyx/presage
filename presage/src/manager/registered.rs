@@ -2080,6 +2080,8 @@ impl<S: Store> Manager<S, Registered> {
                 }],
                 invite_link_password: link.password.clone(),
                 description: info.description_text,
+                announcements_only: false,
+                terminated: false,
             };
             let mut group = group;
             let avatar = if info.avatar.is_empty() {
@@ -3350,7 +3352,10 @@ async fn update_group<S: Store>(
         }
     });
     if let Some(changes) = signed {
-        if changes.change_epoch <= HIGHEST_KNOWN_CHANGE_EPOCH && group.apply(&changes) {
+        if changes.version == revision
+            && changes.change_epoch <= HIGHEST_KNOWN_CHANGE_EPOCH
+            && group.apply(&changes)
+        {
             debug!(revision = group.revision, "applied the group's change");
             if let Err(error) = store.save_group(master_key, group).await {
                 error!(%error, "failed to save group");
@@ -4239,6 +4244,8 @@ mod invitation_tests {
             requesting_members: vec![],
             invite_link_password: vec![],
             description: None,
+            announcements_only: false,
+            terminated: false,
         };
         assert_eq!(
             told_of_changes(&group, aci, pni),
@@ -4264,6 +4271,8 @@ mod invitation_tests {
             requesting_members: vec![],
             invite_link_password: vec![],
             description: None,
+            announcements_only: false,
+            terminated: false,
         };
         assert_eq!(invited_as(&group(vec![]), aci, pni), None);
         let by_aci = group(vec![pending(
