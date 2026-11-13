@@ -1365,7 +1365,6 @@ impl<S: Store> Manager<S, Registered> {
         let mut sender = self.new_message_sender().await?;
         let recipient = recipient.into();
 
-        let online_only = false;
         // Someone who wrote to our PNI knows only our number: the signature ties our ACI to it,
         // so that our answer joins their chat with our number (Signal-Desktop
         // `shareMyPhoneNumber`).
@@ -1377,6 +1376,8 @@ impl<S: Store> Manager<S, Registered> {
             .contains(&recipient);
         let thread = Thread::Contact(recipient);
         let mut content_body: ContentBody = message.into();
+        // As Signal-Desktop: a queued typing indicator means nothing by the time it arrives.
+        let online_only = matches!(content_body, ContentBody::TypingMessage(_));
 
         self.restore_thread_timer(&thread, &mut content_body).await;
         self.fetch_link_previews(&mut content_body).await;
@@ -1724,7 +1725,7 @@ impl<S: Store> Manager<S, Registered> {
     /// The actions, and who is told: members and invitees before the change, plus those added.
     async fn group_change_actions(
         &self,
-        groups_manager: &GroupsManager<InMemoryCredentialsCache>,
+        groups_manager: &GroupsManager<GroupCredentialsCache>,
         operations: &libsignal_service::groups_v2::GroupOperations,
         group: &Group,
         change: GroupEdit,
@@ -2229,7 +2230,7 @@ impl<S: Store> Manager<S, Registered> {
         message: impl Into<ContentBody>,
         timestamp: u64,
     ) -> Result<Content, Error<S::Error>> {
-        let mut content_body = message.into();
+        let mut content_body: ContentBody = message.into();
         let master_key_bytes = master_key_bytes
             .try_into()
             .expect("Master key bytes to be of size 32.");
@@ -2277,7 +2278,8 @@ impl<S: Store> Manager<S, Registered> {
             ));
         }
 
-        let online_only = false;
+        // As Signal-Desktop: a queued typing indicator means nothing by the time it arrives.
+        let online_only = matches!(content_body, ContentBody::TypingMessage(_));
         let results = sender
             .send_message_to_group(recipients, content_body.clone(), timestamp, online_only)
             .await;
@@ -3231,7 +3233,7 @@ async fn upsert_group<S: Store>(
 
 async fn fetch_group<S: Store>(
     store: &S,
-    groups_manager: &mut GroupsManager<InMemoryCredentialsCache>,
+    groups_manager: &mut GroupsManager<GroupCredentialsCache>,
     master_key: [u8; 32],
 ) -> Result<(), Error<S::Error>> {
     let encrypted_group = groups_manager
