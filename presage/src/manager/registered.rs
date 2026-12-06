@@ -175,9 +175,11 @@ impl Registered {
         ServiceCredentials {
             aci: Some(self.data.service_ids.aci),
             pni: Some(self.data.service_ids.pni),
-            phonenumber: (&self.data.phone_number)
-                .try_into_e164()
-                .expect("valid phone number"),
+            phonenumber: self
+                .data
+                .phone_number
+                .as_ref()
+                .map(|number| number.try_into_e164().expect("valid phone number")),
             password: Some(self.data.password.clone()),
             device_id: self.data.device_id.and_then(|d| d.try_into().ok()),
         }
@@ -189,7 +191,9 @@ impl Registered {
 pub struct RegistrationData {
     pub signal_servers: SignalServers,
     pub device_name: Option<String>,
-    pub phone_number: PhoneNumber,
+    /// None for an account without a phone number, which has no PNI either.
+    #[serde(default)]
+    pub phone_number: Option<PhoneNumber>,
     #[serde(flatten)]
     pub service_ids: ServiceIds,
     pub(crate) password: String,
@@ -790,7 +794,10 @@ impl<S: Store> Manager<S, Registered> {
                 error!(%error, "failed to set account attributes, this is problematic and should never happen!");
             }
 
-            if let Err(error) = register_pre_keys(&store_inner, &mut account_manager).await {
+            if let Err(error) =
+                register_pre_keys(&store_inner, &mut account_manager, &registration_data_inner)
+                    .await
+            {
                 error!(%error, "failed to register pre-keys, this is problematic and should never happen!");
             }
 
@@ -2839,11 +2846,16 @@ impl<S: Store> Manager<S, Registered> {
 
         let aci_protocol_store = self.store.aci_protocol_store();
         let aci_identity_keypair = aci_protocol_store.get_identity_key_pair().await?;
-        let pni_identity_keypair = self
-            .store
-            .pni_protocol_store()
-            .get_identity_key_pair()
-            .await?;
+        let pni_identity_keypair = if self.state.data.service_ids.pni.is_nil() {
+            None
+        } else {
+            Some(
+                self.store
+                    .pni_protocol_store()
+                    .get_identity_key_pair()
+                    .await?,
+            )
+        };
 
         Ok(MessageSender::new(
             identified_websocket,
@@ -2854,7 +2866,7 @@ impl<S: Store> Manager<S, Registered> {
             self.state.data.service_ids.aci,
             self.state.data.service_ids.pni,
             aci_identity_keypair,
-            Some(pni_identity_keypair),
+            pni_identity_keypair,
             self.state.device_id(),
         ))
     }
@@ -3992,7 +4004,7 @@ async fn upsert_contact_from_profile<S: Store>(
 }
 
 /// The capabilities presage has, on any device.
-fn capabilities() -> DeviceCapabilities {
+fn capabilities(optional_phone_number: bool) -> DeviceCapabilities {
     DeviceCapabilities {
         storage: true,
         transfer: false,
@@ -4000,6 +4012,7 @@ fn capabilities() -> DeviceCapabilities {
         spqr: true,
         profiles_v2: false,
         username_change_sync_message: true,
+        optional_phone_number,
     }
 }
 
@@ -4014,14 +4027,16 @@ async fn set_account_attributes<S: Store>(
     if registration_type == RegistrationType::Secondary {
         trace!("setting device capabilities");
         account_manager
-            .set_device_capabilities(&capabilities())
+            .set_device_capabilities(&capabilities(data.phone_number.is_none()))
             .await?;
         return Ok(());
     }
 
     trace!("setting account attributes");
 
-    let pni_registration_id = data.pni_registration_id.ok_or(Error::RelinkNecessary)?;
+    if data.phone_number.is_some() && data.pni_registration_id.is_none() {
+        return Err(Error::RelinkNecessary);
+    }
 
     let name = if let Some(device_name) = data.device_name() {
         let aci_key_pair = store.aci_protocol_store().get_identity_key_pair().await?;
@@ -4039,13 +4054,13 @@ async fn set_account_attributes<S: Store>(
         .set_account_attributes(AccountAttributes {
             fetches_messages: true,
             registration_id: data.registration_id,
-            pni_registration_id,
+            pni_registration_id: data.pni_registration_id,
             name,
             registration_lock: None,
             unidentified_access_key: Some(data.profile_key.derive_access_key().to_vec()),
             unrestricted_unidentified_access: false,
-            capabilities: Some(capabilities()),
-            discoverable_by_phone_number: true,
+            capabilities: Some(capabilities(data.phone_number.is_none())),
+            discoverable_by_phone_number: data.phone_number.is_some(),
             recovery_password: None,
             video: false,
             voice: false,
@@ -4059,6 +4074,7 @@ async fn set_account_attributes<S: Store>(
 async fn register_pre_keys<S: Store>(
     store: &S,
     account_manager: &mut AccountManager,
+    data: &RegistrationData,
 ) -> Result<(), Error<S::Error>> {
     trace!("registering pre keys");
 
@@ -4069,13 +4085,16 @@ async fn register_pre_keys<S: Store>(
     )
     .await
     .map_err(Error::ServiceError)?;
-    register_pre_keys_kind(
-        account_manager,
-        &mut store.pni_protocol_store(),
-        ServiceIdKind::Pni,
-    )
-    .await
-    .map_err(Error::ServiceError)?;
+
+    if !data.service_ids.pni.is_nil() {
+        register_pre_keys_kind(
+            account_manager,
+            &mut store.pni_protocol_store(),
+            ServiceIdKind::Pni,
+        )
+        .await
+        .map_err(Error::ServiceError)?;
+    }
 
     trace!("registered pre keys");
     Ok(())
@@ -4197,6 +4216,48 @@ pub enum GroupJoin {
     /// An administrator has to let us in. Meanwhile the group is stored with what the link
     /// shows of it, and us among its requesting members.
     Requested,
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+
+    #[test]
+    fn registration_data_accepts_legacy_and_missing_phone_numbers() {
+        let phone_number = phonenumber::parse(None, "+12025550123").unwrap();
+        let data = RegistrationData {
+            signal_servers: SignalServers::Staging,
+            device_name: Some("test device".into()),
+            phone_number: Some(phone_number.clone()),
+            service_ids: ServiceIds {
+                aci: Uuid::from_u128(1),
+                pni: Uuid::from_u128(2),
+            },
+            password: "test password".into(),
+            device_id: Some(2),
+            registration_id: 3,
+            pni_registration_id: Some(4),
+            profile_key: ProfileKey::create([0; 32]),
+            ephemeral_backup_key: None,
+        };
+
+        let mut stored = serde_json::to_value(&data).unwrap();
+        assert_eq!(
+            stored["phone_number"],
+            serde_json::to_value(&phone_number).unwrap()
+        );
+        let legacy: RegistrationData = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(legacy.phone_number, Some(phone_number));
+
+        let object = stored.as_object_mut().unwrap();
+        object.remove("phone_number");
+        object.remove("pni");
+        object.remove("pni_registration_id");
+        let phoneless: RegistrationData = serde_json::from_value(stored).unwrap();
+        assert!(phoneless.phone_number.is_none());
+        assert!(phoneless.service_ids.pni.is_nil());
+        assert!(phoneless.pni_registration_id.is_none());
+    }
 }
 
 #[cfg(test)]

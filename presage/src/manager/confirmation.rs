@@ -95,7 +95,7 @@ impl<S: Store> Manager<S, Confirmation> {
                 AccountAttributes {
                     fetches_messages: true,
                     registration_id,
-                    pni_registration_id,
+                    pni_registration_id: Some(pni_registration_id),
                     name: None,
                     registration_lock: None,
                     unidentified_access_key: Some(profile_key.derive_access_key().to_vec()),
@@ -107,6 +107,7 @@ impl<S: Store> Manager<S, Confirmation> {
                         spqr: true,
                         profiles_v2: false,
                         username_change_sync_message: true,
+                        optional_phone_number: false,
                     }),
                     discoverable_by_phone_number: true,
                     recovery_password: None,
@@ -126,7 +127,7 @@ impl<S: Store> Manager<S, Confirmation> {
             state: Registered::with_data(RegistrationData {
                 signal_servers,
                 device_name: None,
-                phone_number,
+                phone_number: Some(phone_number),
                 service_ids: ServiceIds { aci, pni },
                 password,
                 device_id: None,
