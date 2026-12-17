@@ -14,7 +14,7 @@ pub use self::registered::{
     GroupEdit, GroupJoin, Registered, RegistrationData, RegistrationType, TransferArchive,
     LONG_TEXT_CONTENT_TYPE,
 };
-pub use self::registration::{Registration, RegistrationOptions};
+pub use self::registration::{Registration, RegistrationOptions, RegistrationProgress};
 
 /// Signal manager
 ///
