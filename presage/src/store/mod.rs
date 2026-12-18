@@ -220,6 +220,7 @@ pub trait ContentsStore: Send + Sync {
     fn delete_message(
         &mut self,
         thread: &Thread,
+        sender: &ServiceId,
         timestamp: u64,
     ) -> impl Future<Output = Result<bool, Self::ContentsStoreError>>;
 
@@ -234,6 +235,7 @@ pub trait ContentsStore: Send + Sync {
     fn message(
         &self,
         thread: &Thread,
+        sender: &ServiceId,
         timestamp: u64,
     ) -> impl Future<Output = Result<Option<Content>, Self::ContentsStoreError>>;
 

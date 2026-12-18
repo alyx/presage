@@ -160,6 +160,9 @@ impl Store for SqliteStore {
             query!("DELETE FROM identities")
                 .execute(&mut *transaction)
                 .await?;
+            query("DELETE FROM pinned_identities")
+                .execute(&mut *transaction)
+                .await?;
             query!("DELETE FROM pre_keys")
                 .execute(&mut *transaction)
                 .await?;
@@ -515,6 +518,7 @@ mod tests {
         let profile_key =
             presage::libsignal_service::zkgroup::profiles::ProfileKey { bytes: [0; 32] };
         let identity = IdentityKeyPair::generate(&mut rand::rng());
+        store.pin_identity(&aci, identity.identity_key()).await?;
 
         store
             .store_master_key(Some(&MasterKey { inner: [0; 32] }))

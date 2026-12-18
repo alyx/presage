@@ -812,6 +812,11 @@ impl<S: Store> Manager<S, Registered> {
                             };
                             match envelope {
                                 Ok(Some(mut content)) => {
+                                    if !accepts_incoming_content(&content, state.manager.state.data.service_ids.aci()) {
+                                        warn!("dropping content from an invalid origin");
+                                        ack.ack();
+                                        continue;
+                                    }
                                     match is_blocked(&state.manager.store, &content).await {
                                         Ok(true) => {
                                             debug!(sender = %content.metadata.sender.service_id_string(), "dropping message from blocked contact or group");
@@ -823,10 +828,6 @@ impl<S: Store> Manager<S, Registered> {
                                         }
                                     }
 
-                                    note_pni_signature(
-                                        &state.manager.state.pni_signature_to,
-                                        &content,
-                                    );
                                     if let ContentBody::DecryptionErrorMessage(e) = &content.body {
                                         error!(
                                             error = ?e,
@@ -838,6 +839,10 @@ impl<S: Store> Manager<S, Registered> {
                                             state,
                                         ));
                                     }
+                                    note_pni_signature(
+                                        &state.manager.state.pni_signature_to,
+                                        &content,
+                                    );
 
                                     if let ContentBody::SynchronizeMessage(SyncMessage {
                                         content: Some(SyncContent::Request(request)),
@@ -3560,9 +3565,8 @@ async fn save_message<S: Store>(
                     if deleted_story {
                         debug!(ts, "story deleted");
                         None
-                    } else if let Some(mut existing_msg) = store.message(&thread, *ts).await? {
+                    } else if let Some(mut existing_msg) = store.message(&thread, &message.metadata.sender, *ts).await? {
                         // replace an existing message by an empty NullMessage
-                        existing_msg.metadata.sender = Aci::from(Uuid::nil()).into();
                         existing_msg.body = NullMessage::default().into();
                         store.save_message(&thread, existing_msg).await?;
                         debug!(%thread, ts, "message in thread deleted");
@@ -3618,7 +3622,7 @@ async fn save_message<S: Store>(
                 };
                 // Note: Not marking the message as deleted, like when receiving deletion requests by others.
                 // This matches the behavior of Signal Desktop, where the message completely disappears from the timeline.
-                let result = store.delete_message(&thread, timestamp).await;
+                let result = store.delete_message(&thread, &sender, timestamp).await;
                 if !result.is_ok_and(|d| d) {
                     tracing::warn!(
                         "Could not delete message referenced by delete-for-self message; ignoring."
@@ -4146,6 +4150,16 @@ mod transfer_archive_tests {
     }
 }
 
+fn accepts_incoming_content(content: &Content, own_aci: Aci) -> bool {
+    match content.body {
+        ContentBody::DecryptionErrorMessage(_) => true,
+        ContentBody::SynchronizeMessage(_) => {
+            !content.metadata.was_plaintext && content.metadata.sender == ServiceId::Aci(own_aci)
+        }
+        _ => !content.metadata.was_plaintext,
+    }
+}
+
 /// Someone who wrote to our PNI gets our PNI signature with what we send, until their delivery
 /// receipt says they took a message from our ACI, as Signal-Desktop does.
 fn note_pni_signature(
@@ -4174,13 +4188,13 @@ fn note_pni_signature(
 #[cfg(test)]
 mod pni_signature_tests {
     use libsignal_service::{
-        content::{Content, Metadata},
+        content::{Content, ContentBody, Metadata},
         prelude::Uuid,
-        proto::{receipt_message, DataMessage, ReceiptMessage},
+        proto::{receipt_message, DataMessage, ReceiptMessage, SyncMessage},
         protocol::{Aci, Pni, ServiceId},
     };
 
-    use super::note_pni_signature;
+    use super::{accepts_incoming_content, note_pni_signature};
 
     fn content(sender: ServiceId, destination: ServiceId, receipt: bool) -> Content {
         let metadata = Metadata {
@@ -4206,6 +4220,20 @@ mod pni_signature_tests {
         } else {
             Content::from_body(DataMessage::default(), metadata)
         }
+    }
+
+    #[test]
+    fn only_accepts_sync_from_our_authenticated_account() {
+        let own = Aci::from(Uuid::from_u128(1));
+        let peer = ServiceId::Aci(Aci::from(Uuid::from_u128(2)));
+        let mut incoming = content(ServiceId::Aci(own), ServiceId::Aci(own), false);
+        incoming.body = ContentBody::SynchronizeMessage(SyncMessage::default());
+        assert!(accepts_incoming_content(&incoming, own));
+        incoming.metadata.was_plaintext = true;
+        assert!(!accepts_incoming_content(&incoming, own));
+        incoming.metadata.was_plaintext = false;
+        incoming.metadata.sender = peer;
+        assert!(!accepts_incoming_content(&incoming, own));
     }
 
     #[test]
