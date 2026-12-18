@@ -93,6 +93,14 @@ pub struct ClearParams {
 }
 
 impl ClearParams {
+    pub(crate) fn registration() -> Self {
+        Self {
+            metadata: true,
+            keys: true,
+            ..Self::default()
+        }
+    }
+
     pub fn everything() -> Self {
         Self {
             metadata: true,

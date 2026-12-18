@@ -154,7 +154,7 @@ impl<S: Store> Manager<S, Registration> {
             return Err(Error::AlreadyRegisteredError);
         }
 
-        store.clear(ClearParams::everything()).await?;
+        store.clear(ClearParams::registration()).await?;
 
         // generate a random alphanumeric 24 chars password
         let mut rng = rand::rng();

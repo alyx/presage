@@ -69,7 +69,7 @@ impl<S: Store> Manager<S, Linking> {
     ) -> Result<Manager<S, Registered>, Error<S::Error>> {
         // clear the database: the moment we start the process, old API credentials are invalidated
         // and you won't be able to use this client anyways
-        store.clear(ClearParams::everything()).await?;
+        store.clear(ClearParams::registration()).await?;
 
         // generate a random alphanumeric 24 chars password
         let mut rng = rng();
@@ -197,7 +197,7 @@ impl<S: Store> Manager<S, Linking> {
                 Ok(manager)
             }
             Err(e) => {
-                store.clear(ClearParams::everything()).await?;
+                store.clear(ClearParams::registration()).await?;
                 Err(e)
             }
         }
