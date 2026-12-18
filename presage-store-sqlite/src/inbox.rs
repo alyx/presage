@@ -8,7 +8,7 @@ pub(super) async fn keep(
     generation: &[u8; 32],
     content: &Content,
 ) -> Result<i64, SqliteStoreError> {
-    if !store.transaction_owner {
+    if store.transaction_owner.is_none() {
         return Err(SqliteStoreError::InvalidTransaction);
     }
     let metadata = &content.metadata;

@@ -1307,6 +1307,93 @@ mod test {
 
     /// The notice never takes the place of a message stored at the same millisecond.
     #[tokio::test]
+    async fn receive_inbox_rolls_back_and_isolated_generations_survive_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use chrono::TimeZone;
+        use presage::{
+            libsignal_service::content::{Content, ContentBody, Metadata},
+            proto::DataMessage,
+            store::{ClearParams, Store},
+        };
+        let mut store = SqliteStore::open(":memory:", OnNewIdentity::Trust).await?;
+        let sender = ServiceId::Aci(Uuid::from_u128(9).into());
+        let remote = ProtocolAddress::new(sender.service_id_string(), DeviceId::new(1).unwrap());
+        let identity = IdentityKeyPair::generate(&mut rand::rng());
+        let at = chrono::Utc.timestamp_millis_opt(1000).unwrap();
+        let content = Content {
+            metadata: Metadata {
+                sender,
+                destination: sender,
+                sender_device: DeviceId::new(1).unwrap(),
+                client_timestamp: at,
+                server_timestamp: at,
+                needs_receipt: true,
+                unidentified_sender: false,
+                server_guid: Some(Uuid::from_u128(42)),
+                was_plaintext: false,
+                pni_verified: None,
+            },
+            body: ContentBody::DataMessage(DataMessage {
+                body: Some("stored".into()),
+                ..Default::default()
+            }),
+        };
+        let generation = [1; 32];
+        let other = [2; 32];
+        let transaction = store.transaction().await?;
+        let participant = transaction.clone();
+        assert!(participant.clone().commit().await.is_err());
+        assert!(participant.transaction().await.is_err());
+        store_session_with(&mut transaction.aci_protocol_store(), &remote, &identity).await?;
+        transaction.keep_decrypted(&generation, &content).await?;
+        drop(transaction);
+        assert!(participant.decrypted(&generation).await.is_err());
+        assert!(store.decrypted(&generation).await?.is_empty());
+        assert!(
+            store
+                .aci_protocol_store()
+                .load_session(&remote)
+                .await?
+                .is_none()
+        );
+
+        let transaction = store.transaction().await?;
+        store_session_with(&mut transaction.aci_protocol_store(), &remote, &identity).await?;
+        let id = transaction.keep_decrypted(&generation, &content).await?;
+        transaction.commit().await?;
+        assert!(
+            store
+                .aci_protocol_store()
+                .load_session(&remote)
+                .await?
+                .is_some()
+        );
+        assert!(store.decrypted(&other).await?.is_empty());
+        store.handled(&other, id).await?;
+        let pending = store.decrypted(&generation).await?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].1.metadata.server_guid,
+            content.metadata.server_guid
+        );
+        let reset = ClearParams {
+            keys: true,
+            metadata: true,
+            ..ClearParams::default()
+        };
+        let guard = store.try_receive_guard().unwrap();
+        assert!(store.clone().try_receive_guard().is_none());
+        assert!(matches!(
+            store.clear(reset.clone()).await,
+            Err(SqliteStoreError::ReceiveActive)
+        ));
+        drop(guard);
+        store.clear(reset).await?;
+        assert!(store.decrypted(&generation).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn the_notice_does_not_replace_a_message() -> Result<(), Box<dyn std::error::Error>> {
         use presage::{
             libsignal_service::content::{Content, ContentBody, Metadata},

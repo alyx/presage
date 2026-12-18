@@ -81,7 +81,7 @@ impl<R: RangeBounds<u64>> MessagesQueryParams<R> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ClearParams {
     pub metadata: bool,
     pub keys: bool,
@@ -514,6 +514,7 @@ pub trait Store:
     + 'static
 {
     type Error: StoreError;
+    type ReceiveGuard: Send;
     type AciStore: ProtocolStore
         + PreKeysStore
         + SenderKeyStore
@@ -536,6 +537,9 @@ pub trait Store:
         &mut self,
         params: ClearParams,
     ) -> impl Future<Output = Result<(), <Self as StateStore>::StateStoreError>> + Send;
+
+    /// Reserve receive processing until the guard is dropped. Reset must use the same gate.
+    fn try_receive_guard(&self) -> Option<Self::ReceiveGuard>;
 
     /// Begin a write transaction. Dropping its owner rolls back uncommitted writes.
     fn transaction(&self) -> impl Future<Output = Result<Self, Self::Error>>;

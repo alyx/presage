@@ -3,7 +3,7 @@
 use std::{
     fmt,
     ops::{Deref, DerefMut},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use futures::{
@@ -21,7 +21,7 @@ use sqlx::{
 pub(crate) enum Db {
     Pool(SqlitePool),
     /// Every query in one transaction, until it is taken out to be committed.
-    Transaction(SharedTransaction),
+    Transaction(Weak<Mutex<Option<Transaction<'static, Sqlite>>>>),
 }
 
 pub(crate) type SharedTransaction = Arc<Mutex<Option<Transaction<'static, Sqlite>>>>;
@@ -50,9 +50,12 @@ impl Db {
 
 /// The shared transaction, while nobody else uses it.
 async fn locked(
-    transaction: &SharedTransaction,
+    transaction: &Weak<Mutex<Option<Transaction<'static, Sqlite>>>>,
 ) -> Result<OwnedMutexGuard<Option<Transaction<'static, Sqlite>>>, sqlx::Error> {
-    let guard = transaction.clone().lock_owned().await;
+    let owner = transaction
+        .upgrade()
+        .ok_or_else(|| sqlx::Error::Protocol("the transaction owner has been dropped".into()))?;
+    let guard = owner.lock_owned().await;
     if guard.is_none() {
         return Err(sqlx::Error::Protocol(
             "a clone of the store outlived its committed transaction".into(),

@@ -1,7 +1,7 @@
 use std::{str::FromStr, sync::Arc, time::Duration};
 
-use db::{Db, Write};
-use futures::lock::Mutex;
+use db::{Db, SharedTransaction, Write};
+use futures::lock::{Mutex, OwnedMutexGuard};
 
 use presage::{
     libsignal_service::{
@@ -21,8 +21,8 @@ use sqlx::{
 mod content;
 mod data;
 mod db;
-mod inbox;
 mod error;
+mod inbox;
 mod protocol;
 mod stories;
 
@@ -35,7 +35,8 @@ use crate::error::SqlxErrorExt;
 #[derive(Debug)]
 pub struct SqliteStore {
     pub(crate) db: Db,
-    transaction_owner: bool,
+    transaction_owner: Option<SharedTransaction>,
+    receive_lock: Arc<Mutex<()>>,
     pub(crate) trust_new_identities: OnNewIdentity,
 }
 
@@ -43,7 +44,8 @@ impl Clone for SqliteStore {
     fn clone(&self) -> Self {
         Self {
             db: self.db.clone(),
-            transaction_owner: false,
+            transaction_owner: None,
+            receive_lock: self.receive_lock.clone(),
             trust_new_identities: self.trust_new_identities.clone(),
         }
     }
@@ -148,7 +150,8 @@ impl SqliteStore {
         sqlx::migrate!().run(&db).await?;
         Ok(Self {
             db: Db::Pool(db),
-            transaction_owner: false,
+            transaction_owner: None,
+            receive_lock: Default::default(),
             trust_new_identities,
         })
     }
@@ -156,12 +159,16 @@ impl SqliteStore {
 
 impl Store for SqliteStore {
     type Error = SqliteStoreError;
+    type ReceiveGuard = OwnedMutexGuard<()>;
 
     type AciStore = SqliteProtocolStore;
 
     type PniStore = SqliteProtocolStore;
 
     async fn clear(&mut self, params: ClearParams) -> Result<(), SqliteStoreError> {
+        let _receive_guard = self
+            .try_receive_guard()
+            .ok_or(SqliteStoreError::ReceiveActive)?;
         let mut transaction = self.begin_write().await.into_protocol_error()?;
 
         if params.metadata || params.keys || params.messages || params.threads {
@@ -271,26 +278,33 @@ impl Store for SqliteStore {
         Ok(())
     }
 
+    fn try_receive_guard(&self) -> Option<Self::ReceiveGuard> {
+        self.receive_lock.clone().try_lock_owned()
+    }
+
     async fn transaction(&self) -> Result<Self, SqliteStoreError> {
         let Db::Pool(pool) = &self.db else {
             return Err(SqliteStoreError::InvalidTransaction);
         };
         let transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let owner = Arc::new(Mutex::new(Some(transaction)));
         Ok(Self {
-            db: Db::Transaction(Arc::new(Mutex::new(Some(transaction)))),
-            transaction_owner: true,
+            db: Db::Transaction(Arc::downgrade(&owner)),
+            transaction_owner: Some(owner),
+            receive_lock: self.receive_lock.clone(),
             trust_new_identities: self.trust_new_identities.clone(),
         })
     }
 
     async fn commit(self) -> Result<(), SqliteStoreError> {
-        let Db::Transaction(shared) = self.db else {
+        let Some(shared) = self.transaction_owner else {
             return Err(SqliteStoreError::InvalidTransaction);
         };
-        if !self.transaction_owner {
-            return Err(SqliteStoreError::InvalidTransaction);
-        }
-        let transaction = shared.lock().await.take().ok_or(SqliteStoreError::InvalidTransaction)?;
+        let transaction = shared
+            .lock()
+            .await
+            .take()
+            .ok_or(SqliteStoreError::InvalidTransaction)?;
         transaction.commit().await?;
         Ok(())
     }
@@ -651,28 +665,27 @@ mod tests {
             )
             .await?;
         store.save_group_avatar([0; 32], "", &vec![]).await?;
-        store
-            .save_message(
-                &thread,
-                presage::libsignal_service::content::Content {
-                    metadata: presage::libsignal_service::content::Metadata {
-                        sender: aci,
-                        destination: aci,
-                        sender_device: device_id.try_into().unwrap(),
-                        pni_verified: None,
-                        client_timestamp: Utc::now(),
-                        server_timestamp: Utc::now(),
-                        needs_receipt: false,
-                        unidentified_sender: false,
-                        was_plaintext: false,
-                        server_guid: None,
-                    },
-                    body: presage::libsignal_service::content::ContentBody::NullMessage(
-                        presage::proto::NullMessage { padding: None },
-                    ),
-                },
-            )
-            .await?;
+        let message = presage::libsignal_service::content::Content {
+            metadata: presage::libsignal_service::content::Metadata {
+                sender: aci,
+                destination: aci,
+                sender_device: device_id.try_into().unwrap(),
+                pni_verified: None,
+                client_timestamp: Utc::now(),
+                server_timestamp: Utc::now(),
+                needs_receipt: false,
+                unidentified_sender: false,
+                was_plaintext: false,
+                server_guid: None,
+            },
+            body: presage::libsignal_service::content::ContentBody::NullMessage(
+                presage::proto::NullMessage { padding: None },
+            ),
+        };
+        store.save_message(&thread, message.clone()).await?;
+        let transaction = store.transaction().await?;
+        transaction.keep_decrypted(&[0; 32], &message).await?;
+        transaction.commit().await?;
         store
             .add_sticker_pack(&presage::store::StickerPack {
                 id: vec![],

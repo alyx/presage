@@ -11,8 +11,8 @@ use libsignal_service::pre_keys::PreKeysStore;
 use libsignal_service::prelude::SessionStoreExt;
 use libsignal_service::protocol::{ProtocolAddress, SessionStore};
 use libsignal_service::provisioning::ProvisioningSecrets;
-use libsignal_service::session_lock::SessionLock;
 use libsignal_service::push_service::HIGHEST_KNOWN_CHANGE_EPOCH;
+use libsignal_service::session_lock::SessionLock;
 use libsignal_service::{
     attachment_cipher::decrypt_in_place,
     cipher,
@@ -765,6 +765,10 @@ impl<S: Store> Manager<S, Registered> {
         &mut self,
     ) -> Result<impl Stream<Item = Received>, Error<S::Error>> {
         // NB: here, we initialise a *fresh* Signal websocket, which means any other use of the previous one will go into nirvana
+        let receive_guard = self
+            .store
+            .try_receive_guard()
+            .ok_or(Error::ReceiveAlreadyRunning)?;
         let identified_websocket = self.identified_websocket(true).await?;
 
         let mut account_manager = AccountManager::new(
@@ -805,7 +809,7 @@ impl<S: Store> Manager<S, Registered> {
             future::pending::<()>().await
         };
 
-        let init = StreamState::new(self.clone(), identified_websocket).await?;
+        let init = StreamState::new(self.clone(), identified_websocket, receive_guard).await?;
 
         debug!("starting to consume incoming message stream");
 
@@ -815,6 +819,13 @@ impl<S: Store> Manager<S, Registered> {
                     if let Some(received) = state.missed.pop_front() {
                         return Some((received, state));
                     }
+                    if let Some(content) = state.pending.pop_front() {
+                        if let Err(error) = state.handle_pending(content).await {
+                            error!(%error, "could not replay pending content");
+                            return None;
+                        }
+                        continue;
+                    }
                     match state.encrypted_messages.next().await {
                         Some(Ok(Incoming::Envelope { envelope, ack })) => {
                             // Who sent an unsealed envelope, as the server authenticated it:
@@ -823,506 +834,31 @@ impl<S: Store> Manager<S, Registered> {
                             // What a retry receipt names the message by.
                             let timestamp = envelope.client_timestamp();
                             let source_device = envelope.source_device_id();
-                            let envelope = {
-                                // the permit is released at the end of the block (impl Drop)
-                                match envelope.parse_destination_service_id() {
-                                    None => {
-                                        warn!("Message has no destination service ID, dropping.");
-                                        continue;
-                                    }
-                                    Some(ServiceId::Aci(_)) => {
-                                        state
-                                            .manager
-                                            .new_service_cipher_aci()
-                                            .open_envelope(envelope, &mut rand::rng())
-                                            .await
-                                    }
-                                    Some(ServiceId::Pni(pni)) => {
-                                        if pni == state.manager.state.data.service_ids.pni()
-                                            && envelope.parse_source_service_id().is_none()
-                                        {
-                                            warn!("Got a sealed sender message to our PNI? Invalid message, ignoring.");
-                                            continue;
-                                        }
-                                        state
-                                            .manager
-                                            .new_service_cipher_pni()
-                                            .open_envelope(envelope, &mut rng())
-                                            .await
-                                    }
+                            let result = state.decrypt_and_keep(envelope).await;
+                            let envelope = match result {
+                                Ok(envelope) => envelope,
+                                Err(error) => {
+                                    error!(%error, "could not commit incoming envelope");
+                                    return None;
                                 }
                             };
                             match envelope {
-                                Ok(Some(mut content)) => {
-                                    if !accepts_incoming_content(&content, state.manager.state.data.service_ids.aci()) {
-                                        warn!("dropping content from an invalid origin");
-                                        ack.ack();
-                                        continue;
-                                    }
-                                    match is_blocked(&state.manager.store, &content).await {
-                                        Ok(true) => {
-                                            debug!(sender = %content.metadata.sender.service_id_string(), "dropping message from blocked contact or group");
-                                            continue;
-                                        }
-                                        Ok(false) => {}
-                                        Err(error) => {
-                                            warn!(%error, "failed to check blocked state")
-                                        }
-                                    }
-
-                                    if let ContentBody::DecryptionErrorMessage(message) =
-                                        content.body
-                                    {
-                                        warn!(
-                                            sender = %content.metadata.sender.service_id_string(),
-                                            device = %content.metadata.sender_device,
-                                            timestamp = message.timestamp,
-                                            "a device of theirs failed to decrypt a message of ours"
-                                        );
-                                        ack.ack();
-                                        return Some((
-                                            Received::RetryReceipt {
-                                                sender: content.metadata.sender,
-                                                sender_device: content.metadata.sender_device,
-                                                message,
-                                            },
-                                            state,
-                                        ));
-                                    }
-                                    note_pni_signature(
-                                        &state.manager.state.pni_signature_to,
-                                        &content,
-                                    );
-
-                                    if let ContentBody::SynchronizeMessage(SyncMessage {
-                                        content: Some(SyncContent::Request(request)),
-                                        ..
-                                    }) = &content.body
-                                    {
-                                        use libsignal_service::content::sync_message::request::Type as RequestType;
-
-                                        // Only the primary answers, as with Signal's apps: the answer reaches every device.
-                                        match (state.manager.registration_type(), request.r#type())
-                                        {
-                                            (RegistrationType::Secondary, t) => {
-                                                debug!(type = ?t, "a linked device leaves sync requests to the primary")
-                                            }
-                                            (_, RequestType::Contacts) => {
-                                                let contacts = state
-                                                    .manager
-                                                    .store
-                                                    .contacts()
-                                                    .await
-                                                    .map(|i| {
-                                                        i.collect::<Result<Vec<_>, _>>()
-                                                            .unwrap_or_default()
-                                                    })
-                                                    .unwrap_or_default();
-
-                                                let mut message_sender =
-                                                    state.message_sender.clone();
-                                                let aci =
-                                                    state.manager.state.data.service_ids.aci();
-                                                tokio::task::spawn_local(async move {
-                                                    let result = message_sender
-                                                    .send_contact_details(
-                                                        &ServiceId::Aci(aci),
-                                                        None,
-                                                        contacts.into_iter().map(|c| libsignal_service::sender::ContactDetails {
-                                                            number: c.phone_number.map(|p| p.to_string()),
-                                                            aci: Some(c.uuid.to_string()),
-                                                            aci_binary: Some(c.uuid.into_bytes().into()),
-                                                            name: Some(c.name),
-                                                            // send_contact_details doesn't write avatar data yet.
-                                                            avatar: None,
-                                                            expire_timer: Some(c.expire_timer),
-                                                            expire_timer_version: Some(c.expire_timer_version),
-                                                            inbox_position: None,
-                                                        }),
-                                                        false,
-                                                        true,
-                                                    )
-                                                    .await;
-
-                                                    if let Err(error) = result {
-                                                        warn!(%error, "Error sending contact details to other devices");
-                                                    }
-                                                });
-                                            }
-                                            (_, RequestType::Keys) => {
-                                                let mut message_sender =
-                                                    state.message_sender.clone();
-                                                let account_entropy_pool = match state
-                                                    .manager
-                                                    .account_entropy_pool()
-                                                    .await
-                                                {
-                                                    Ok(aep) => aep.map(|aep| aep.to_string()),
-                                                    Err(error) => {
-                                                        warn!(%error, "failed to load account entropy pool");
-                                                        None
-                                                    }
-                                                };
-                                                tokio::task::spawn_local(async move {
-                                                    let result = message_sender.send_sync_message(SyncMessage {
-                                                        content: Some(SyncContent::Keys(libsignal_service::content::sync_message::Keys {
-                                                            account_entropy_pool,
-                                                            media_root_backup_key: None,
-                                                        })),
-                                                        ..SyncMessage::with_padding(&mut rand::rng())
-                                                    }).await;
-
-                                                    if let Err(error) = result {
-                                                        warn!(%error, "Error sending keys to other devices");
-                                                    }
-                                                });
-                                            }
-                                            (_, RequestType::Blocked) => {
-                                                let blocked = match state
-                                                    .manager
-                                                    .store
-                                                    .blocked()
-                                                    .await
-                                                {
-                                                    Ok(blocked) => blocked,
-                                                    Err(error) => {
-                                                        warn!(%error, "failed to load blocked contacts and groups");
-                                                        Vec::new()
-                                                    }
-                                                };
-                                                let mut message_sender =
-                                                    state.message_sender.clone();
-                                                tokio::task::spawn_local(async move {
-                                                    let result = message_sender
-                                                        .send_sync_message(SyncMessage {
-                                                            content: Some(SyncContent::Blocked(
-                                                                blocked_sync_message(&blocked),
-                                                            )),
-                                                            ..SyncMessage::with_padding(
-                                                                &mut rand::rng(),
-                                                            )
-                                                        })
-                                                        .await;
-
-                                                    if let Err(error) = result {
-                                                        warn!(%error, "Error sending blocked contacts to other devices");
-                                                    }
-                                                });
-                                            }
-                                            (_, t) => {
-                                                info!(type = ?t, "Got sync request of currently unhandled type")
-                                            }
-                                        }
-                                    }
-
-                                    // sticker pack operations
-                                    if let ContentBody::SynchronizeMessage(SyncMessage {
-                                        sticker_pack_operation,
-                                        ..
-                                    }) = &content.body
-                                    {
-                                        for operation in sticker_pack_operation {
-                                            match operation.r#type() {
-                                                sticker_pack_operation::Type::Install => {
-                                                    // the primary resends every installed pack on
-                                                    // a configuration request
-                                                    match state
-                                                        .manager
-                                                        .store
-                                                        .has_sticker_pack(operation.pack_id())
-                                                        .await
-                                                    {
-                                                        Ok(true) => {
-                                                            debug!(
-                                                                "sticker pack already installed"
-                                                            );
-                                                            continue;
-                                                        }
-                                                        Ok(false) => {}
-                                                        Err(error) => warn!(
-                                                            %error,
-                                                            "failed to look up sticker pack, downloading it"
-                                                        ),
-                                                    }
-                                                    let store = state.manager.store.clone();
-                                                    let unidentified_websocket = match state
-                                                        .manager
-                                                        .unidentified_websocket()
-                                                        .await
-                                                    {
-                                                        Ok(ws) => ws,
-                                                        Err(error) => {
-                                                            warn!(%error, "failed to open unidentified websocket, skipping sticker pack");
-                                                            continue;
-                                                        }
-                                                    };
-                                                    let operation = operation.clone();
-
-                                                    // download stickers in the background
-                                                    tokio::spawn(async move {
-                                                        match download_sticker_pack(
-                                                            store,
-                                                            unidentified_websocket,
-                                                            &operation,
-                                                        )
-                                                        .await
-                                                        {
-                                                            Ok(sticker_pack) => {
-                                                                debug!(
-                                                                "downloaded sticker pack: {} made by {}",
-                                                                sticker_pack.manifest.title,
-                                                                sticker_pack.manifest.author
-                                                            );
-                                                            }
-                                                            Err(error) => error!(
-                                                                %error,
-                                                                "failed to download sticker pack"
-                                                            ),
-                                                        }
-                                                    });
-                                                }
-                                                sticker_pack_operation::Type::Remove => match state
-                                                    .manager
-                                                    .store
-                                                    .remove_sticker_pack(operation.pack_id())
-                                                    .await
-                                                {
-                                                    Ok(was_present) => {
-                                                        debug!(was_present, "removed stick pack")
-                                                    }
-                                                    Err(error) => {
-                                                        error!(
-                                                            %error,
-                                                            "failed to remove sticker pack"
-                                                        )
-                                                    }
-                                                },
-                                            }
-                                        }
-                                    }
-
-                                    // key synchronization sent from the primary device
-                                    if let ContentBody::SynchronizeMessage(SyncMessage {
-                                        content: Some(SyncContent::Keys(keys)),
-                                        ..
-                                    }) = &content.body
-                                    {
-                                        debug!("received key sync message");
-                                        if state.manager.registration_type()
-                                            == RegistrationType::Primary
-                                        {
-                                            warn!("received a key sync message as a primary device; ignoring")
-                                        } else {
-                                            match keys
-                                                .account_entropy_pool
-                                                .as_ref()
-                                                .map(|s| AccountEntropyPool::from_str(s))
-                                            {
-                                                Some(Ok(aep)) => {
-                                                    if let Err(error) = state
-                                                        .manager
-                                                        .store
-                                                        .store_account_entropy_pool(Some(&aep))
-                                                        .await
-                                                    {
-                                                        error!(%error, "failed to store account entropy pool");
-                                                    }
-                                                }
-                                                Some(Err(error)) => {
-                                                    warn!(%error, "cannot convert account entropy pool from string")
-                                                }
-                                                None => {}
-                                            }
-                                        }
-                                    }
-
-                                    if let ContentBody::SynchronizeMessage(SyncMessage {
-                                        content: Some(SyncContent::Configuration(configuration)),
-                                        ..
-                                    }) = &content.body
-                                    {
-                                        debug!(
-                                            ?configuration,
-                                            "received configuration sync message"
-                                        );
-                                        if state.manager.registration_type()
-                                            == RegistrationType::Primary
-                                        {
-                                            warn!("received a configuration sync message as a primary device; ignoring")
-                                        } else if let Err(error) = super::settings::update_settings(
-                                            &mut state.manager.store,
-                                            &state.manager.state.settings,
-                                            |s| s.apply(configuration),
-                                        )
-                                        .await
-                                        {
-                                            error!(%error, "failed to store settings");
-                                        }
-                                    }
-
-                                    // The primary device told us to fetch stuff again from the storage service.
-                                    if let ContentBody::SynchronizeMessage(SyncMessage {
-                                        content: Some(SyncContent::FetchLatest(fetch_latest)),
-                                        ..
-                                    }) = &content.body
-                                    {
-                                        if fetch_latest.r#type()
-                                            == sync_message::fetch_latest::Type::StorageManifest
-                                        {
-                                            let stories = state.manager.settings().stories;
-                                            if let Err(error) = sync_from_storage_service(
-                                                &mut state.manager.store,
-                                                state.manager.state.identified_push_service(),
-                                                &mut state.groups_manager,
-                                                &state.manager.state.settings,
-                                            )
-                                            .await
-                                            {
-                                                warn!(%error, "failed to sync from the storage service");
-                                            }
-
-                                            // The stories header is only read on connect; the server kicks the old socket.
-                                            if stories != state.manager.settings().stories {
-                                                debug!("stories setting changed, reconnecting identified websocket");
-                                                if let Err(error) =
-                                                    state.reconnect_identified_websocket().await
-                                                {
-                                                    error!(%error, "failed to reconnect identified websocket");
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    // group update
-                                    if let ContentBody::DataMessage(DataMessage {
-                                        group_v2:
-                                            Some(GroupContextV2 {
-                                                master_key: Some(master_key_bytes),
-                                                revision: Some(revision),
-                                                group_change,
-                                            }),
-                                        ..
-                                    })
-                                    | ContentBody::SynchronizeMessage(SyncMessage {
-                                        content:
-                                            Some(SyncContent::Sent(sync_message::Sent {
-                                                message:
-                                                    Some(DataMessage {
-                                                        group_v2:
-                                                            Some(GroupContextV2 {
-                                                                master_key: Some(master_key_bytes),
-                                                                revision: Some(revision),
-                                                                group_change,
-                                                            }),
-                                                        ..
-                                                    }),
-                                                ..
-                                            })),
-                                        ..
-                                    })
-                                    | ContentBody::StoryMessage(StoryMessage {
-                                        group:
-                                            Some(GroupContextV2 {
-                                                master_key: Some(master_key_bytes),
-                                                revision: Some(revision),
-                                                group_change,
-                                            }),
-                                        ..
-                                    }) = &content.body
-                                    {
-                                        match update_group(
-                                            &state.manager.store,
-                                            &mut state.groups_manager,
-                                            master_key_bytes,
-                                            *revision,
-                                            group_change.as_deref(),
-                                        )
-                                        .await
-                                        {
-                                            Ok(read) => {
-                                                // The message tells of its own change.
-                                                let missed: Vec<_> = read
-                                                    .into_iter()
-                                                    .filter(|missed| {
-                                                        group_change.is_none()
-                                                            || missed.changes.version != *revision
-                                                    })
-                                                    .collect();
-                                                if let (false, Ok(master_key)) = (
-                                                    missed.is_empty(),
-                                                    <[u8; 32]>::try_from(
-                                                        master_key_bytes.as_slice(),
-                                                    ),
-                                                ) {
-                                                    state.missed.push_back(
-                                                        Received::MissedGroupChanges {
-                                                            master_key,
-                                                            changes: missed,
-                                                        },
-                                                    );
-                                                }
-                                            }
-                                            Err(error) => {
-                                                warn!(%error, "failed to update the group")
-                                            }
-                                        }
-                                    }
-
-                                    if let Some(data_message) = data_message_mut(&mut content.body)
-                                    {
-                                        if let Some(pointer) = data_message
-                                            .attachments
-                                            .iter()
-                                            .find(|a| a.content_type() == LONG_TEXT_CONTENT_TYPE)
-                                        {
-                                            match state.manager.get_attachment(pointer).await {
-                                                Ok(bytes) => {
-                                                    debug!("downloaded long-text attachment");
-                                                    data_message.body = Some(
-                                                        String::from_utf8_lossy(&bytes)
-                                                            .into_owned(),
-                                                    );
-                                                }
-                                                Err(error) => {
-                                                    warn!(%error, "failed to download long-text attachment, keeping truncated body")
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    if let Some(timestamp) = delivery_receipt_timestamp(&content) {
-                                        state.queue_delivery_receipt(
-                                            content.metadata.sender,
-                                            timestamp,
-                                        );
-                                    }
-
-                                    let saved =
-                                        match state.manager.identified_websocket(false).await {
-                                            Ok(mut websocket) => {
-                                                save_message(
-                                                    &mut state.manager.store,
-                                                    &mut websocket,
-                                                    content.clone(),
-                                                    None,
-                                                )
-                                                .await
-                                            }
-                                            Err(error) => Err(error),
-                                        };
-                                    if let Err(error) = saved {
-                                        error!(%error, "error saving message to store");
-                                    }
-
+                                Ok(Some(content)) => {
                                     ack.ack();
-                                    // After the changes it brought to light.
-                                    state.missed.push_back(Received::Content(Box::new(content)));
+                                    if let Err(error) = state.handle_pending(content).await {
+                                        error!(%error, "pending content processing failed");
+                                        return None;
+                                    }
                                     continue;
                                 }
                                 Ok(None) => {
                                     debug!("empty envelope, message will be skipped!")
                                 }
                                 Err(error) => {
+                                    if is_store_failure(&error) {
+                                        error!(%error, "incoming envelope storage failed");
+                                        return None;
+                                    }
                                     error!(%error, "error opening envelope, message will be skipped!");
                                     use libsignal_service::cipher::SealedSenderDecryptionError;
                                     use libsignal_service::prelude::ServiceError;
@@ -2872,8 +2408,13 @@ impl<S: Store> Manager<S, Registered> {
     }
 
     fn new_service_cipher_aci(&self) -> ServiceCipher<S::AciStore> {
+        self.service_cipher_aci(&self.store)
+            .with_session_lock(self.state.session_lock.clone())
+    }
+
+    fn service_cipher_aci(&self, store: &S) -> ServiceCipher<S::AciStore> {
         ServiceCipher::new(
-            self.store.aci_protocol_store(),
+            store.aci_protocol_store(),
             self.state
                 .service_configuration()
                 .unidentified_sender_trust_roots,
@@ -2882,12 +2423,11 @@ impl<S: Store> Manager<S, Registered> {
                 self.state.device_id(),
             ),
         )
-        .with_session_lock(self.state.session_lock.clone())
     }
 
-    fn new_service_cipher_pni(&self) -> ServiceCipher<S::PniStore> {
+    fn service_cipher_pni(&self, store: &S) -> ServiceCipher<S::PniStore> {
         ServiceCipher::new(
-            self.store.pni_protocol_store(),
+            store.pni_protocol_store(),
             self.state
                 .service_configuration()
                 .unidentified_sender_trust_roots,
@@ -2896,7 +2436,6 @@ impl<S: Store> Manager<S, Registered> {
                 self.state.device_id(),
             ),
         )
-        .with_session_lock(self.state.session_lock.clone())
     }
 
     /// Returns the title of a thread (contact or group).
@@ -3039,7 +2578,9 @@ impl<S: Store> Manager<S, Registered> {
             .identified_push_service()
             .request(
                 reqwest::Method::GET,
-                Endpoint::service(format!("/v1/devices/transfer_archive?timeout={wait_seconds}")),
+                Endpoint::service(format!(
+                    "/v1/devices/transfer_archive?timeout={wait_seconds}"
+                )),
                 HttpAuthOverride::NoOverride,
             )?
             .timeout(std::time::Duration::from_secs(wait_seconds + 15))
@@ -3510,8 +3051,425 @@ async fn download_sticker<C: ContentsStore>(
     Ok(ciphertext)
 }
 
+fn receive_generation(data: &RegistrationData) -> [u8; 32] {
+    let mut hash = sha2::Sha256::new();
+    hash.update(b"Presage receive generation");
+    hash.update(data.service_ids.aci.as_bytes());
+    hash.update(data.device_id.unwrap_or_default().to_be_bytes());
+    hash.update(data.password.as_bytes());
+    hash.finalize().into()
+}
+
+fn is_store_failure(error: &ServiceError) -> bool {
+    use libsignal_service::cipher::SealedSenderDecryptionError;
+    use libsignal_service::protocol::SignalProtocolError;
+
+    match error {
+        ServiceError::SignalProtocolError(error)
+        | ServiceError::SealedSenderDecryptionError(SealedSenderDecryptionError {
+            inner: error,
+            ..
+        }) => {
+            matches!(
+                error,
+                SignalProtocolError::ApplicationCallbackError(..)
+                    | SignalProtocolError::InvalidState("sqlite" | "presage sqlite store error", _)
+            )
+        }
+        _ => false,
+    }
+}
+
+async fn handle_received<S: Store>(
+    state: &mut StreamState<S>,
+    mut content: Content,
+) -> Result<(), Error<S::Error>> {
+    if !accepts_incoming_content(&content, state.manager.state.data.service_ids.aci())
+        || is_blocked(&state.manager.store, &content).await?
+    {
+        return Ok(());
+    }
+
+    if let ContentBody::DecryptionErrorMessage(message) = content.body {
+        warn!(
+            sender = %content.metadata.sender.service_id_string(),
+            device = %content.metadata.sender_device,
+            timestamp = message.timestamp,
+            "a device of theirs failed to decrypt a message of ours"
+        );
+        state.missed.push_back(Received::RetryReceipt {
+            sender: content.metadata.sender,
+            sender_device: content.metadata.sender_device,
+            message,
+        });
+        return Ok(());
+    }
+    note_pni_signature(&state.manager.state.pni_signature_to, &content);
+
+    if let ContentBody::SynchronizeMessage(SyncMessage {
+        content: Some(SyncContent::Request(request)),
+        ..
+    }) = &content.body
+    {
+        use libsignal_service::content::sync_message::request::Type as RequestType;
+
+        // Only the primary answers, as with Signal's apps: the answer reaches every device.
+        match (state.manager.registration_type(), request.r#type()) {
+            (RegistrationType::Secondary, t) => {
+                debug!(type = ?t, "a linked device leaves sync requests to the primary")
+            }
+            (_, RequestType::Contacts) => {
+                let contacts = state
+                    .manager
+                    .store
+                    .contacts()
+                    .await
+                    .map(|i| i.collect::<Result<Vec<_>, _>>().unwrap_or_default())
+                    .unwrap_or_default();
+
+                let mut message_sender = state.message_sender.clone();
+                let aci = state.manager.state.data.service_ids.aci();
+                tokio::task::spawn_local(async move {
+                    let result = message_sender
+                        .send_contact_details(
+                            &ServiceId::Aci(aci),
+                            None,
+                            contacts.into_iter().map(|c| {
+                                libsignal_service::sender::ContactDetails {
+                                    number: c.phone_number.map(|p| p.to_string()),
+                                    aci: Some(c.uuid.to_string()),
+                                    aci_binary: Some(c.uuid.into_bytes().into()),
+                                    name: Some(c.name),
+                                    // send_contact_details doesn't write avatar data yet.
+                                    avatar: None,
+                                    expire_timer: Some(c.expire_timer),
+                                    expire_timer_version: Some(c.expire_timer_version),
+                                    inbox_position: None,
+                                }
+                            }),
+                            false,
+                            true,
+                        )
+                        .await;
+
+                    if let Err(error) = result {
+                        warn!(%error, "Error sending contact details to other devices");
+                    }
+                });
+            }
+            (_, RequestType::Keys) => {
+                let mut message_sender = state.message_sender.clone();
+                let account_entropy_pool = match state.manager.account_entropy_pool().await {
+                    Ok(aep) => aep.map(|aep| aep.to_string()),
+                    Err(error) => {
+                        warn!(%error, "failed to load account entropy pool");
+                        None
+                    }
+                };
+                tokio::task::spawn_local(async move {
+                    let result = message_sender
+                        .send_sync_message(SyncMessage {
+                            content: Some(SyncContent::Keys(
+                                libsignal_service::content::sync_message::Keys {
+                                    account_entropy_pool,
+                                    media_root_backup_key: None,
+                                },
+                            )),
+                            ..SyncMessage::with_padding(&mut rand::rng())
+                        })
+                        .await;
+
+                    if let Err(error) = result {
+                        warn!(%error, "Error sending keys to other devices");
+                    }
+                });
+            }
+            (_, RequestType::Blocked) => {
+                let blocked = match state.manager.store.blocked().await {
+                    Ok(blocked) => blocked,
+                    Err(error) => {
+                        warn!(%error, "failed to load blocked contacts and groups");
+                        Vec::new()
+                    }
+                };
+                let mut message_sender = state.message_sender.clone();
+                tokio::task::spawn_local(async move {
+                    let result = message_sender
+                        .send_sync_message(SyncMessage {
+                            content: Some(SyncContent::Blocked(blocked_sync_message(&blocked))),
+                            ..SyncMessage::with_padding(&mut rand::rng())
+                        })
+                        .await;
+
+                    if let Err(error) = result {
+                        warn!(%error, "Error sending blocked contacts to other devices");
+                    }
+                });
+            }
+            (_, t) => {
+                info!(type = ?t, "Got sync request of currently unhandled type")
+            }
+        }
+    }
+
+    // sticker pack operations
+    if let ContentBody::SynchronizeMessage(SyncMessage {
+        sticker_pack_operation,
+        ..
+    }) = &content.body
+    {
+        for operation in sticker_pack_operation {
+            match operation.r#type() {
+                sticker_pack_operation::Type::Install => {
+                    // the primary resends every installed pack on
+                    // a configuration request
+                    match state
+                        .manager
+                        .store
+                        .has_sticker_pack(operation.pack_id())
+                        .await
+                    {
+                        Ok(true) => {
+                            debug!("sticker pack already installed");
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(error) => warn!(
+                            %error,
+                            "failed to look up sticker pack, downloading it"
+                        ),
+                    }
+                    let store = state.manager.store.clone();
+                    let unidentified_websocket = match state.manager.unidentified_websocket().await
+                    {
+                        Ok(ws) => ws,
+                        Err(error) => {
+                            warn!(%error, "failed to open unidentified websocket, skipping sticker pack");
+                            continue;
+                        }
+                    };
+                    let operation = operation.clone();
+
+                    // download stickers in the background
+                    tokio::spawn(async move {
+                        match download_sticker_pack(store, unidentified_websocket, &operation).await
+                        {
+                            Ok(sticker_pack) => {
+                                debug!(
+                                    "downloaded sticker pack: {} made by {}",
+                                    sticker_pack.manifest.title, sticker_pack.manifest.author
+                                );
+                            }
+                            Err(error) => error!(
+                                %error,
+                                "failed to download sticker pack"
+                            ),
+                        }
+                    });
+                }
+                sticker_pack_operation::Type::Remove => match state
+                    .manager
+                    .store
+                    .remove_sticker_pack(operation.pack_id())
+                    .await
+                {
+                    Ok(was_present) => {
+                        debug!(was_present, "removed stick pack")
+                    }
+                    Err(error) => {
+                        error!(
+                            %error,
+                            "failed to remove sticker pack"
+                        )
+                    }
+                },
+            }
+        }
+    }
+
+    // key synchronization sent from the primary device
+    if let ContentBody::SynchronizeMessage(SyncMessage {
+        content: Some(SyncContent::Keys(keys)),
+        ..
+    }) = &content.body
+    {
+        debug!("received key sync message");
+        if state.manager.registration_type() == RegistrationType::Primary {
+            warn!("received a key sync message as a primary device; ignoring")
+        } else {
+            match keys
+                .account_entropy_pool
+                .as_ref()
+                .map(|s| AccountEntropyPool::from_str(s))
+            {
+                Some(Ok(aep)) => state.manager.store.store_account_entropy_pool(Some(&aep)).await?,
+                Some(Err(error)) => {
+                    warn!(%error, "cannot convert account entropy pool from string")
+                }
+                None => {}
+            }
+        }
+    }
+
+    if let ContentBody::SynchronizeMessage(SyncMessage {
+        content: Some(SyncContent::Configuration(configuration)),
+        ..
+    }) = &content.body
+    {
+        debug!(?configuration, "received configuration sync message");
+        if state.manager.registration_type() == RegistrationType::Primary {
+            warn!("received a configuration sync message as a primary device; ignoring")
+        } else {
+            super::settings::update_settings(
+                &mut state.manager.store,
+                &state.manager.state.settings,
+                |s| s.apply(configuration),
+            ).await?;
+        }
+    }
+
+    // The primary device told us to fetch stuff again from the storage service.
+    if let ContentBody::SynchronizeMessage(SyncMessage {
+        content: Some(SyncContent::FetchLatest(fetch_latest)),
+        ..
+    }) = &content.body
+    {
+        if fetch_latest.r#type() == sync_message::fetch_latest::Type::StorageManifest {
+            let stories = state.manager.settings().stories;
+            if let Err(error) = sync_from_storage_service(
+                &mut state.manager.store,
+                state.manager.state.identified_push_service(),
+                &mut state.groups_manager,
+                &state.manager.state.settings,
+            )
+            .await
+            {
+                warn!(%error, "failed to sync from the storage service");
+            }
+
+            // The stories header is only read on connect; the server kicks the old socket.
+            if stories != state.manager.settings().stories {
+                debug!("stories setting changed, reconnecting identified websocket");
+                if let Err(error) = state.reconnect_identified_websocket().await {
+                    error!(%error, "failed to reconnect identified websocket");
+                }
+            }
+        }
+    }
+
+    // group update
+    if let ContentBody::DataMessage(DataMessage {
+        group_v2:
+            Some(GroupContextV2 {
+                master_key: Some(master_key_bytes),
+                revision: Some(revision),
+                group_change,
+            }),
+        ..
+    })
+    | ContentBody::SynchronizeMessage(SyncMessage {
+        content:
+            Some(SyncContent::Sent(sync_message::Sent {
+                message:
+                    Some(DataMessage {
+                        group_v2:
+                            Some(GroupContextV2 {
+                                master_key: Some(master_key_bytes),
+                                revision: Some(revision),
+                                group_change,
+                            }),
+                        ..
+                    }),
+                ..
+            })),
+        ..
+    })
+    | ContentBody::StoryMessage(StoryMessage {
+        group:
+            Some(GroupContextV2 {
+                master_key: Some(master_key_bytes),
+                revision: Some(revision),
+                group_change,
+            }),
+        ..
+    }) = &content.body
+    {
+        match update_group(
+            &state.manager.store,
+            &mut state.groups_manager,
+            master_key_bytes,
+            *revision,
+            group_change.as_deref(),
+        )
+        .await
+        {
+            Ok(read) => {
+                // The message tells of its own change.
+                let missed: Vec<_> = read
+                    .into_iter()
+                    .filter(|missed| group_change.is_none() || missed.changes.version != *revision)
+                    .collect();
+                if let (false, Ok(master_key)) = (
+                    missed.is_empty(),
+                    <[u8; 32]>::try_from(master_key_bytes.as_slice()),
+                ) {
+                    state.missed.push_back(Received::MissedGroupChanges {
+                        master_key,
+                        changes: missed,
+                    });
+                }
+            }
+            Err(error) => {
+                warn!(%error, "failed to update the group")
+            }
+        }
+    }
+
+    if let Some(data_message) = data_message_mut(&mut content.body) {
+        if let Some(pointer) = data_message
+            .attachments
+            .iter()
+            .find(|a| a.content_type() == LONG_TEXT_CONTENT_TYPE)
+        {
+            match state.manager.get_attachment(pointer).await {
+                Ok(bytes) => {
+                    debug!("downloaded long-text attachment");
+                    data_message.body = Some(String::from_utf8_lossy(&bytes).into_owned());
+                }
+                Err(error) => {
+                    warn!(%error, "failed to download long-text attachment, keeping truncated body")
+                }
+            }
+        }
+    }
+
+    let mut websocket = state.manager.identified_websocket(false).await?;
+    match save_message(
+        &mut state.manager.store,
+        &mut websocket,
+        content.clone(),
+        None,
+    )
+    .await {
+        Ok(()) => {}
+        Err(Error::InvalidThread(error)) => {
+            debug!(%error, "incoming content has no storable thread");
+        }
+        Err(error) => return Err(error),
+    }
+    if let Some(timestamp) = delivery_receipt_timestamp(&content) {
+        state.queue_delivery_receipt(content.metadata.sender, timestamp);
+    }
+    // After the changes it brought to light.
+    state.missed.push_back(Received::Content(Box::new(content)));
+    Ok(())
+}
+
 struct StreamState<S: Store> {
     manager: Manager<S, Registered>,
+    _receive_guard: S::ReceiveGuard,
+    generation: [u8; 32],
+    pending: std::collections::VecDeque<(i64, Content)>,
     encrypted_messages: Pin<Box<dyn Stream<Item = Result<Incoming, ServiceError>> + Send>>,
     groups_manager: GroupsManager<GroupCredentialsCache>,
     message_sender: MessageSender<S::AciStore>,
@@ -3533,8 +3491,14 @@ impl<S: Store> StreamState<S> {
     async fn new(
         manager: Manager<S, Registered>,
         identified_websocket: SignalWebSocket<websocket::Identified>,
+        receive_guard: S::ReceiveGuard,
     ) -> Result<Self, Error<S::Error>> {
+        let generation = receive_generation(manager.registration_data());
+        let pending = manager.store.decrypted(&generation).await?.into();
         Ok(Self {
+            _receive_guard: receive_guard,
+            generation,
+            pending,
             encrypted_messages: Box::pin(MessagePipe::from_socket(identified_websocket).stream()),
             groups_manager: Box::pin(manager.groups_manager()).await?,
             message_sender: manager.new_message_sender().await?,
@@ -3544,6 +3508,70 @@ impl<S: Store> StreamState<S> {
             missed: Default::default(),
             manager,
         })
+    }
+
+    async fn verify_generation(&self, store: &S) -> Result<(), Error<S::Error>> {
+        if store
+            .load_registration_data()
+            .await?
+            .is_some_and(|data| receive_generation(&data) == self.generation)
+        {
+            return Ok(());
+        }
+        Err(Error::RelinkNecessary)
+    }
+
+    async fn decrypt_and_keep(
+        &self,
+        envelope: libsignal_service::proto::Envelope,
+    ) -> Result<Result<Option<(i64, Content)>, ServiceError>, Error<S::Error>> {
+        let ids = &self.manager.state.data.service_ids;
+        let destination = envelope.parse_destination_service_id();
+        if destination != Some(ids.aci().into())
+            && !(!ids.pni.is_nil()
+                && destination == Some(ServiceId::Pni(ids.pni()))
+                && envelope.parse_source_service_id().is_some())
+        {
+            return Ok(Ok(None));
+        }
+        let _step = self.manager.state.session_lock.step().await;
+        let transaction = self.manager.store.transaction().await?;
+        self.verify_generation(&transaction).await?;
+        let decrypted = if matches!(destination, Some(ServiceId::Pni(_))) {
+            self.manager
+                .service_cipher_pni(&transaction)
+                .open_envelope(envelope, &mut rng())
+                .await
+        } else {
+            self.manager
+                .service_cipher_aci(&transaction)
+                .open_envelope(envelope, &mut rng())
+                .await
+        };
+        let content = match decrypted {
+            Ok(content) => content,
+            Err(error) => return Ok(Err(error)),
+        };
+        let pending = if let Some(content) = content {
+            let id = transaction
+                .keep_decrypted(&self.generation, &content)
+                .await?;
+            Some((id, content))
+        } else {
+            None
+        };
+        transaction.commit().await?;
+        Ok(Ok(pending))
+    }
+
+    async fn handle_pending(
+        &mut self,
+        (id, content): (i64, Content),
+    ) -> Result<(), Error<S::Error>> {
+        self.verify_generation(&self.manager.store).await?;
+        handle_received(self, content).await?;
+        self.manager.store.handled(&self.generation, id).await?;
+        Ok(())
     }
 
     fn queue_delivery_receipt(&mut self, sender: ServiceId, timestamp: u64) {
@@ -3753,7 +3781,10 @@ async fn save_message<S: Store>(
                     if deleted_story {
                         debug!(ts, "story deleted");
                         None
-                    } else if let Some(mut existing_msg) = store.message(&thread, &message.metadata.sender, *ts).await? {
+                    } else if let Some(mut existing_msg) = store
+                        .message(&thread, &message.metadata.sender, *ts)
+                        .await?
+                    {
                         // replace an existing message by an empty NullMessage
                         existing_msg.body = NullMessage::default().into();
                         store.save_message(&thread, existing_msg).await?;
@@ -4224,7 +4255,8 @@ mod registration_tests {
 
     #[test]
     fn registration_data_accepts_legacy_and_missing_phone_numbers() {
-        let phone_number = phonenumber::parse(None, "+12025550123").unwrap();
+        let phone_number =
+            libsignal_service::prelude::phonenumber::parse(None, "+12025550123").unwrap();
         let data = RegistrationData {
             signal_servers: SignalServers::Staging,
             device_name: Some("test device".into()),
@@ -4246,14 +4278,14 @@ mod registration_tests {
             stored["phone_number"],
             serde_json::to_value(&phone_number).unwrap()
         );
-        let legacy: RegistrationData = serde_json::from_value(stored.clone()).unwrap();
+        let legacy: RegistrationData = serde_json::from_str(&stored.to_string()).unwrap();
         assert_eq!(legacy.phone_number, Some(phone_number));
 
         let object = stored.as_object_mut().unwrap();
         object.remove("phone_number");
         object.remove("pni");
         object.remove("pni_registration_id");
-        let phoneless: RegistrationData = serde_json::from_value(stored).unwrap();
+        let phoneless: RegistrationData = serde_json::from_str(&stored.to_string()).unwrap();
         assert!(phoneless.phone_number.is_none());
         assert!(phoneless.service_ids.pni.is_nil());
         assert!(phoneless.pni_registration_id.is_none());

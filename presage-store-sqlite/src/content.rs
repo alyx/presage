@@ -1342,7 +1342,8 @@ mod test {
         all.run(&db).await?;
         let store = SqliteStore {
             db: crate::db::Db::Pool(db),
-            transaction_owner: false,
+            transaction_owner: None,
+            receive_lock: Default::default(),
             trust_new_identities: OnNewIdentity::Trust,
         };
         let thread = Thread::Contact(sender);

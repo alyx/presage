@@ -26,6 +26,8 @@ pub enum SqliteStoreError {
     InvalidFormat,
     #[error("invalid transaction owner or state")]
     InvalidTransaction,
+    #[error("stop the receive stream before clearing the store")]
+    ReceiveActive,
     #[error(transparent)]
     Protocol(#[from] SignalProtocolError),
     #[error("invalid device ID: {0}")]
