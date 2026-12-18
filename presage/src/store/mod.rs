@@ -537,6 +537,28 @@ pub trait Store:
         params: ClearParams,
     ) -> impl Future<Output = Result<(), <Self as StateStore>::StateStoreError>> + Send;
 
+    /// Begin a write transaction. Dropping its owner rolls back uncommitted writes.
+    fn transaction(&self) -> impl Future<Output = Result<Self, Self::Error>>;
+
+    fn commit(self) -> impl Future<Output = Result<(), Self::Error>>;
+
+    fn keep_decrypted(
+        &self,
+        generation: &[u8; 32],
+        content: &Content,
+    ) -> impl Future<Output = Result<i64, Self::Error>>;
+
+    fn decrypted(
+        &self,
+        generation: &[u8; 32],
+    ) -> impl Future<Output = Result<Vec<(i64, Content)>, Self::Error>>;
+
+    fn handled(
+        &self,
+        generation: &[u8; 32],
+        id: i64,
+    ) -> impl Future<Output = Result<(), Self::Error>>;
+
     fn aci_protocol_store(&self) -> Self::AciStore;
 
     fn pni_protocol_store(&self) -> Self::PniStore;

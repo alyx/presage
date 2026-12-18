@@ -1,4 +1,7 @@
-use std::{str::FromStr, time::Duration};
+use std::{str::FromStr, sync::Arc, time::Duration};
+
+use db::{Db, Write};
+use futures::lock::Mutex;
 
 use presage::{
     libsignal_service::{
@@ -11,12 +14,14 @@ use presage::{
 };
 use protocol::{IdentityType, SqliteProtocolStore};
 use sqlx::{
-    SqlitePool, query, query_scalar,
+    query, query_scalar,
     sqlite::{SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 
 mod content;
 mod data;
+mod db;
+mod inbox;
 mod error;
 mod protocol;
 mod stories;
@@ -27,20 +32,29 @@ pub use sqlx::sqlite::SqliteConnectOptions;
 
 use crate::error::SqlxErrorExt;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SqliteStore {
-    pub(crate) db: SqlitePool,
+    pub(crate) db: Db,
+    transaction_owner: bool,
     pub(crate) trust_new_identities: OnNewIdentity,
+}
+
+impl Clone for SqliteStore {
+    fn clone(&self) -> Self {
+        Self {
+            db: self.db.clone(),
+            transaction_owner: false,
+            trust_new_identities: self.trust_new_identities.clone(),
+        }
+    }
 }
 
 impl SqliteStore {
     /// Begins a transaction that writes, taking the write lock at once. A deferred transaction
     /// that reads before it writes fails with `SQLITE_BUSY`, which no busy timeout waits out,
     /// when another connection to the database writes in between.
-    pub(crate) async fn begin_write(
-        &self,
-    ) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, sqlx::Error> {
-        self.db.begin_with("BEGIN IMMEDIATE").await
+    pub(crate) async fn begin_write(&self) -> Result<Write, sqlx::Error> {
+        self.db.begin_write().await
     }
 
     /// Until unpinned, sending to `address` with any other identity fails, whatever
@@ -133,7 +147,8 @@ impl SqliteStore {
 
         sqlx::migrate!().run(&db).await?;
         Ok(Self {
-            db,
+            db: Db::Pool(db),
+            transaction_owner: false,
             trust_new_identities,
         })
     }
@@ -148,6 +163,12 @@ impl Store for SqliteStore {
 
     async fn clear(&mut self, params: ClearParams) -> Result<(), SqliteStoreError> {
         let mut transaction = self.begin_write().await.into_protocol_error()?;
+
+        if params.metadata || params.keys || params.messages || params.threads {
+            query("DELETE FROM decrypted_contents")
+                .execute(&mut *transaction)
+                .await?;
+        }
 
         if params.metadata {
             query!("DELETE FROM kv").execute(&mut *transaction).await?;
@@ -250,6 +271,49 @@ impl Store for SqliteStore {
         Ok(())
     }
 
+    async fn transaction(&self) -> Result<Self, SqliteStoreError> {
+        let Db::Pool(pool) = &self.db else {
+            return Err(SqliteStoreError::InvalidTransaction);
+        };
+        let transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+        Ok(Self {
+            db: Db::Transaction(Arc::new(Mutex::new(Some(transaction)))),
+            transaction_owner: true,
+            trust_new_identities: self.trust_new_identities.clone(),
+        })
+    }
+
+    async fn commit(self) -> Result<(), SqliteStoreError> {
+        let Db::Transaction(shared) = self.db else {
+            return Err(SqliteStoreError::InvalidTransaction);
+        };
+        if !self.transaction_owner {
+            return Err(SqliteStoreError::InvalidTransaction);
+        }
+        let transaction = shared.lock().await.take().ok_or(SqliteStoreError::InvalidTransaction)?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    async fn keep_decrypted(
+        &self,
+        generation: &[u8; 32],
+        content: &presage::libsignal_service::content::Content,
+    ) -> Result<i64, SqliteStoreError> {
+        inbox::keep(self, generation, content).await
+    }
+
+    async fn decrypted(
+        &self,
+        generation: &[u8; 32],
+    ) -> Result<Vec<(i64, presage::libsignal_service::content::Content)>, SqliteStoreError> {
+        inbox::load(self, generation).await
+    }
+
+    async fn handled(&self, generation: &[u8; 32], id: i64) -> Result<(), SqliteStoreError> {
+        inbox::remove(self, generation, id).await
+    }
+
     fn aci_protocol_store(&self) -> Self::AciStore {
         SqliteProtocolStore {
             store: self.clone(),
@@ -267,7 +331,9 @@ impl Store for SqliteStore {
     /// Closes the pool, waiting for all connections to close.
     /// Call before exit: SQLCipher's atexit cleanup races connections still closing.
     async fn close(&self) -> Result<(), SqliteStoreError> {
-        self.db.close().await;
+        if let Db::Pool(pool) = &self.db {
+            pool.close().await;
+        }
         Ok(())
     }
 }
@@ -468,7 +534,7 @@ mod tests {
 
         store.close().await?;
 
-        assert!(clone.db.is_closed());
+        assert!(matches!(&clone.db, Db::Pool(pool) if pool.is_closed()));
         Ok(())
     }
 

@@ -186,7 +186,7 @@ impl SqlGroup<'_> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, sqlx::FromRow)]
 pub struct SqlMessage {
     pub ts: u64,
     pub server_ts: Option<u64>,

@@ -24,6 +24,8 @@ pub enum SqliteStoreError {
     PhoneNumber(#[from] phonenumber::ParseError),
     #[error("conversation error")]
     InvalidFormat,
+    #[error("invalid transaction owner or state")]
+    InvalidTransaction,
     #[error(transparent)]
     Protocol(#[from] SignalProtocolError),
     #[error("invalid device ID: {0}")]

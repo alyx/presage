@@ -1328,7 +1328,8 @@ mod test {
 
         all.run(&db).await?;
         let store = SqliteStore {
-            db,
+            db: crate::db::Db::Pool(db),
+            transaction_owner: false,
             trust_new_identities: OnNewIdentity::Trust,
         };
         let thread = Thread::Contact(sender);
