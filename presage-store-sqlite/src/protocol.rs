@@ -1315,7 +1315,12 @@ mod test {
             proto::DataMessage,
             store::{ClearParams, Store},
         };
-        let mut store = SqliteStore::open(":memory:", OnNewIdentity::Trust).await?;
+        let directory = tempfile::tempdir()?;
+        let url = format!(
+            "sqlite://{}",
+            directory.path().join("inbox.sqlite").display()
+        );
+        let store = SqliteStore::open(&url, OnNewIdentity::Trust).await?;
         let sender = ServiceId::Aci(Uuid::from_u128(9).into());
         let remote = ProtocolAddress::new(sender.service_id_string(), DeviceId::new(1).unwrap());
         let identity = IdentityKeyPair::generate(&mut rand::rng());
@@ -1361,6 +1366,8 @@ mod test {
         store_session_with(&mut transaction.aci_protocol_store(), &remote, &identity).await?;
         let id = transaction.keep_decrypted(&generation, &content).await?;
         transaction.commit().await?;
+        store.close().await?;
+        let mut store = SqliteStore::open(&url, OnNewIdentity::Trust).await?;
         assert!(
             store
                 .aci_protocol_store()

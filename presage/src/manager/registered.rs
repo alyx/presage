@@ -767,6 +767,11 @@ impl<S: Store> Manager<S, Registered> {
             .store
             .try_receive_guard()
             .ok_or(Error::ReceiveAlreadyRunning)?;
+        let generation = receive_generation(self.registration_data());
+        if !matches!(self.store.load_registration_data().await?, Some(data) if receive_generation(&data) == generation)
+        {
+            return Err(Error::RelinkNecessary);
+        }
         let identified_websocket = self.identified_websocket(true).await?;
 
         let mut account_manager = AccountManager::new(
@@ -3300,7 +3305,13 @@ async fn handle_received<S: Store>(
                 .as_ref()
                 .map(|s| AccountEntropyPool::from_str(s))
             {
-                Some(Ok(aep)) => state.manager.store.store_account_entropy_pool(Some(&aep)).await?,
+                Some(Ok(aep)) => {
+                    state
+                        .manager
+                        .store
+                        .store_account_entropy_pool(Some(&aep))
+                        .await?
+                }
                 Some(Err(error)) => {
                     warn!(%error, "cannot convert account entropy pool from string")
                 }
@@ -3322,7 +3333,8 @@ async fn handle_received<S: Store>(
                 &mut state.manager.store,
                 &state.manager.state.settings,
                 |s| s.apply(configuration),
-            ).await?;
+            )
+            .await?;
         }
     }
 
@@ -3448,7 +3460,8 @@ async fn handle_received<S: Store>(
         content.clone(),
         None,
     )
-    .await {
+    .await
+    {
         Ok(()) => {}
         Err(Error::InvalidThread(error)) => {
             debug!(%error, "incoming content has no storable thread");
