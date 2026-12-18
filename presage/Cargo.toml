@@ -10,6 +10,7 @@ license = "AGPL-3.0-only"
 default = []
 # brings libsignal-net and all its dependencies
 cdsi = ["libsignal-service/cdsi"]
+history = ["dep:libsignal-message-backup", "dep:protobuf"]
 
 [dependencies]
 libsignal-service = { git = "https://github.com/whisperfish/libsignal-service-rs", rev = "e4b545d588102fb21782c88cfef8e2e9f29d45d4", default-features = false, features = [
@@ -39,6 +40,8 @@ regex = "1.12.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy"] }
 scraper = "0.25.0"
 percent-encoding = "2"
+libsignal-message-backup = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.2", features = ["test-util"], optional = true }
+protobuf = { version = "3.7", optional = true }
 
 [dev-dependencies]
 quickcheck = "1.0.3"

@@ -95,7 +95,7 @@ impl<S: Store> Manager<S, Linking> {
             ),
             async move {
                 if let Some(SecondaryDeviceProvisioning::Url(url)) = rx.next().await {
-                    debug!("generating qrcode from provisioning link: {}", &url);
+                    debug!("received provisioning URL");
                     if provisioning_link_channel.send(url).is_err() {
                         return Err(Error::LinkingError);
                     }

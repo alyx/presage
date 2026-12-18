@@ -1,6 +1,8 @@
 #![warn(clippy::large_futures)]
 
 mod errors;
+#[cfg(feature = "history")]
+pub mod history;
 pub mod manager;
 pub mod model;
 mod serde;
