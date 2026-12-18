@@ -22,6 +22,33 @@ use crate::{
     data::{SqlContact, SqlGroup, SqlMessage, SqlProfile, SqlStickerPack},
 };
 
+impl SqliteStore {
+    /// Return threads with stored messages, newest activity first.
+    pub async fn recent_threads(&self, limit: u32) -> Result<Vec<Thread>, SqliteStoreError> {
+        let rows: Vec<(Option<Vec<u8>>, Option<Uuid>)> = query_as(
+            "SELECT threads.group_master_key, threads.recipient_id
+             FROM threads
+             JOIN thread_messages ON thread_messages.thread_id = threads.id
+             GROUP BY threads.id
+             ORDER BY MAX(thread_messages.ts) DESC, threads.id DESC
+             LIMIT ?",
+        )
+        .bind(i64::from(limit))
+        .fetch_all(&self.db)
+        .await?;
+        rows.into_iter()
+            .map(|row| match row {
+                (Some(key), None) => key
+                    .try_into()
+                    .map(Thread::Group)
+                    .map_err(|_| SqliteStoreError::InvalidFormat),
+                (None, Some(id)) => Ok(Thread::Contact(ServiceId::Aci(id.into()))),
+                _ => Err(SqliteStoreError::InvalidFormat),
+            })
+            .collect()
+    }
+}
+
 impl ContentsStore for SqliteStore {
     type ContentsStoreError = SqliteStoreError;
 
@@ -1384,5 +1411,26 @@ mod test {
             timestamp: Some(timestamp),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn recent_threads_include_unknown_contacts_in_activity_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = SqliteStore::open(":memory:", OnNewIdentity::Trust).await?;
+        let sender = ServiceId::Aci(Uuid::from_u128(1).into());
+        let contact = Thread::Contact(sender);
+        let group = Thread::Group([2; 32]);
+        store
+            .save_message(&contact, message(sender, 1, data(1)))
+            .await?;
+        store
+            .save_message(&group, message(sender, 2, data(2)))
+            .await?;
+        store
+            .save_message(&contact, message(sender, 3, data(3)))
+            .await?;
+        assert_eq!(store.recent_threads(2).await?, [contact.clone(), group]);
+        assert_eq!(store.recent_threads(1).await?, [contact]);
+        Ok(())
     }
 }
