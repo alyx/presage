@@ -2153,35 +2153,44 @@ impl<S: Store> Manager<S, Registered> {
         Ok(())
     }
 
-    /// Waits up to `timeout` for the primary device to upload the history archive; `Ok(None)`
-    /// if it hasn't yet. Keep `timeout` well below the HTTP client's 65 seconds.
+    /// Poll the primary device's history transfer. `Ok(None)` means the archive is still pending.
+    /// The server-side wait is clamped to 1–45 seconds.
     pub async fn transfer_archive(
         &self,
         timeout: std::time::Duration,
     ) -> Result<Option<TransferArchive>, Error<S::Error>> {
-        let response = self
+        let wait_seconds = timeout.as_secs().clamp(1, 45);
+        let mut response = self
             .identified_push_service()
             .request(
                 reqwest::Method::GET,
-                Endpoint::service(format!(
-                    "/v1/devices/transfer_archive?timeout={}",
-                    timeout.as_secs().max(1)
-                )),
+                Endpoint::service(format!("/v1/devices/transfer_archive?timeout={wait_seconds}")),
                 HttpAuthOverride::NoOverride,
             )?
+            .timeout(std::time::Duration::from_secs(wait_seconds + 15))
             .send()
             .await
             .map_err(ServiceError::from)?;
         match response.status() {
             reqwest::StatusCode::NO_CONTENT => Ok(None),
             reqwest::StatusCode::OK => {
-                let body = response.bytes().await.map_err(ServiceError::from)?;
+                const MAX_RESPONSE_BYTES: usize = 4096;
+                let mut body = Vec::new();
+                while let Some(chunk) = response.chunk().await.map_err(ServiceError::from)? {
+                    if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
+                        return Err(ServiceError::InvalidFrame {
+                            reason: "history archive response exceeds the size limit",
+                        }
+                        .into());
+                    }
+                    body.extend_from_slice(&chunk);
+                }
                 let archive: TransferArchiveResponse = serde_json::from_slice(&body)?;
                 Ok(Some(archive.into()))
             }
             status => Err(ServiceError::UnhandledResponseCode {
                 status,
-                body: response.text().await.unwrap_or_default(),
+                body: String::new(),
             }
             .into()),
         }
@@ -2189,10 +2198,14 @@ impl<S: Store> Manager<S, Registered> {
 }
 
 /// See [`Manager::transfer_archive`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(derive_more::Debug, Clone, PartialEq, Eq)]
 pub enum TransferArchive {
     /// Download from `attachments/{key}` on CDN `cdn`.
-    Uploaded { cdn: u32, key: String },
+    Uploaded {
+        cdn: u32,
+        #[debug(skip)]
+        key: String,
+    },
     /// The user asked to try linking again.
     RelinkRequested,
     /// The upload failed and the user chose to continue without history.
@@ -3162,5 +3175,11 @@ mod transfer_archive_tests {
             parse(r#"{"error":"CONTINUE_WITHOUT_UPLOAD"}"#),
             TransferArchive::ContinueWithoutUpload
         );
+    }
+
+    #[test]
+    fn debug_output_omits_archive_locator() {
+        let archive = parse(r#"{"cdn":3,"key":"private-locator"}"#);
+        assert!(!format!("{archive:?}").contains("private-locator"));
     }
 }
