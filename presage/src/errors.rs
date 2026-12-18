@@ -81,6 +81,8 @@ pub enum Error<S: std::error::Error> {
     RequestingCodeForbidden(RegistrationSessionMetadataResponse),
     #[error("attachment sha256 checksum did not match")]
     UnexpectedAttachmentChecksum,
+    #[error("attachment exceeds the download size limit")]
+    AttachmentTooLarge,
     #[error("Unverified registration session (i.e. wrong verification code)")]
     UnverifiedRegistrationSession,
     #[error("profile cipher error")]

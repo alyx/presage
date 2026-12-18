@@ -2,7 +2,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, OnceLock, RwLock,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{TimeDelta, TimeZone, Utc};
@@ -101,6 +104,7 @@ pub struct Registered {
     pub(crate) unidentified_websocket: Arc<Mutex<Option<SignalWebSocket<websocket::Unidentified>>>>,
     pub(crate) unidentified_sender_certificate: Arc<Mutex<Option<SenderCertificate>>>,
     pub(crate) link_preview_client: OnceLock<reqwest::Client>,
+    suppress_link_previews: Arc<AtomicBool>,
     pub(crate) settings: Arc<RwLock<Settings>>,
     pub(crate) session_lock: SessionLock,
 
@@ -131,6 +135,7 @@ impl Registered {
             unidentified_websocket: Default::default(),
             unidentified_sender_certificate: Default::default(),
             link_preview_client: Default::default(),
+            suppress_link_previews: Default::default(),
             settings: Default::default(),
             group_credentials: Default::default(),
             profile_key: Arc::new(std::sync::RwLock::new(data.profile_key)),
@@ -1130,7 +1135,9 @@ impl<S: Store> Manager<S, Registered> {
 
     /// Sets a preview of the first link of a data message that has no preview yet.
     async fn fetch_link_previews(&self, content_body: &mut ContentBody) {
-        if !self.settings().link_previews {
+        if self.state.suppress_link_previews.load(Ordering::Relaxed)
+            || !self.settings().link_previews
+        {
             return;
         }
         let ContentBody::DataMessage(message) = content_body else {
@@ -1146,6 +1153,13 @@ impl<S: Store> Manager<S, Registered> {
             Ok(preview) => message.preview.extend(preview),
             Err(error) => warn!(%error, "failed to build link preview, sending without"),
         }
+    }
+
+    /// Skip automatic link preview requests for this manager and its clones.
+    pub fn suppress_automatic_link_previews(&self) {
+        self.state
+            .suppress_link_previews
+            .store(true, Ordering::Relaxed);
     }
 
     /// Uploads one attachment prior to linking them in a message.
@@ -1866,7 +1880,29 @@ impl<S: Store> Manager<S, Registered> {
         message: impl Into<ContentBody>,
         timestamp: u64,
     ) -> Result<Content, Error<S::Error>> {
-        let mut content_body: ContentBody = message.into();
+        self.send_group_message(master_key_bytes, message.into(), timestamp, false)
+            .await
+    }
+
+    /// Send to a nonempty group and require server acceptance for every recipient.
+    /// An error may still mean that some recipients received the message.
+    pub async fn send_message_to_group_confirmed(
+        &mut self,
+        master_key_bytes: &[u8],
+        message: impl Into<ContentBody>,
+        timestamp: u64,
+    ) -> Result<Content, Error<S::Error>> {
+        self.send_group_message(master_key_bytes, message.into(), timestamp, true)
+            .await
+    }
+
+    async fn send_group_message(
+        &mut self,
+        master_key_bytes: &[u8],
+        mut content_body: ContentBody,
+        timestamp: u64,
+        require_all: bool,
+    ) -> Result<Content, Error<S::Error>> {
         let master_key_bytes = master_key_bytes
             .try_into()
             .expect("Master key bytes to be of size 32.");
@@ -1914,26 +1950,16 @@ impl<S: Store> Manager<S, Registered> {
             ));
         }
 
+        if require_all && recipients.is_empty() {
+            return Err(MessageSenderError::NoMessagesToSend.into());
+        }
         // As Signal-Desktop: a queued typing indicator means nothing by the time it arrives.
         let online_only = matches!(content_body, ContentBody::TypingMessage(_));
         let results = sender
             .send_message_to_group(recipients, content_body.clone(), timestamp, online_only)
             .await;
 
-        // TODO: Handle the NotFound error in the future by removing all sessions to this UUID and marking it as unregistered, not sending any messages to this contact anymore.
-        results
-            .into_iter()
-            .find(|res| match res {
-                Ok(_) => false,
-                // Ignore any NotFound errors, those mean that e.g. some contact in a group deleted his account.
-                Err(MessageSenderError::NotFound { service_id }) => {
-                    debug!(service_id = %service_id.service_id_string(), "recipient not found, skipping sent message result");
-                    false
-                }
-                // return first error if any
-                Err(_) => true,
-            })
-            .transpose()?;
+        check_group_send_results(results, require_all)?;
 
         if let (Some(body), Some(data_message)) = (full_body, data_message_mut(&mut content_body)) {
             data_message.body = Some(body);
@@ -2061,22 +2087,42 @@ impl<S: Store> Manager<S, Registered> {
         &self,
         attachment_pointer: &AttachmentPointer,
     ) -> Result<Vec<u8>, Error<S::Error>> {
+        self.get_attachment_with_limit(attachment_pointer, usize::MAX)
+            .await
+    }
+
+    async fn get_attachment_with_limit(
+        &self,
+        attachment_pointer: &AttachmentPointer,
+        limit: usize,
+    ) -> Result<Vec<u8>, Error<S::Error>> {
         let expected_digest = attachment_pointer
             .digest
             .as_ref()
             .ok_or_else(|| Error::UnexpectedAttachmentChecksum)?;
 
         let mut service = self.identified_push_service();
-        let mut attachment_stream = service.get_attachment(attachment_pointer).await?;
+        let attachment_stream = service.get_attachment(attachment_pointer).await?;
 
         let plaintext_len = attachment_pointer.size.and_then(|len| len.try_into().ok());
 
         // We need the whole file for the crypto to check out
+        if plaintext_len.is_some_and(|len| len > limit)
+            || attachment_stream
+                .content_length
+                .is_some_and(|len| len > limit as u64)
+        {
+            return Err(Error::AttachmentTooLarge);
+        }
         let mut ciphertext = Vec::with_capacity(plaintext_len.unwrap_or(0));
         let size_bytes = attachment_stream
             .stream
+            .take((limit as u64).saturating_add(1))
             .read_to_end(&mut ciphertext)
             .await?;
+        if size_bytes > limit {
+            return Err(Error::AttachmentTooLarge);
+        }
         trace!(size_bytes, "downloaded encrypted attachment");
 
         let digest = sha2::Sha256::digest(&ciphertext);
@@ -3054,6 +3100,41 @@ async fn download_sticker<C: ContentsStore>(
     Ok(ciphertext)
 }
 
+fn check_group_send_results<T>(
+    results: Vec<Result<T, MessageSenderError>>,
+    require_all: bool,
+) -> Result<(), MessageSenderError> {
+    if require_all && results.is_empty() {
+        return Err(MessageSenderError::NoMessagesToSend);
+    }
+    for result in results {
+        match result {
+            Err(MessageSenderError::NotFound { .. }) if !require_all => {}
+            result => {
+                result?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod group_send_tests {
+    use super::*;
+
+    #[test]
+    fn strict_group_send_requires_acceptance_from_every_recipient() {
+        let missing = || MessageSenderError::NotFound {
+            service_id: ServiceId::Aci(Aci::from(Uuid::from_u128(1))),
+        };
+        assert!(check_group_send_results(vec![Ok(()), Ok(())], true).is_ok());
+        assert!(check_group_send_results(vec![Ok(()), Err(missing())], true).is_err());
+        assert!(check_group_send_results(vec![Err::<(), _>(missing())], true).is_err());
+        assert!(check_group_send_results(vec![Err::<(), _>(missing())], false).is_ok());
+        assert!(check_group_send_results(Vec::<Result<(), _>>::new(), true).is_err());
+    }
+}
+
 fn receive_generation(data: &RegistrationData) -> [u8; 32] {
     let mut hash = sha2::Sha256::new();
     hash.update(b"Presage receive generation");
@@ -3435,13 +3516,19 @@ async fn handle_received<S: Store>(
         }
     }
 
-    if let Some(data_message) = data_message_mut(&mut content.body) {
+    if let Some(data_message) = data_message_mut(&mut content.body)
+        .filter(|message| !message.is_view_once() && message.expire_timer.unwrap_or_default() == 0)
+    {
         if let Some(pointer) = data_message
             .attachments
             .iter()
             .find(|a| a.content_type() == LONG_TEXT_CONTENT_TYPE)
         {
-            match state.manager.get_attachment(pointer).await {
+            match state
+                .manager
+                .get_attachment_with_limit(pointer, 2 * 1024 * 1024)
+                .await
+            {
                 Ok(bytes) => {
                     debug!("downloaded long-text attachment");
                     data_message.body = Some(String::from_utf8_lossy(&bytes).into_owned());
